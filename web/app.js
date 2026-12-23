@@ -1,161 +1,286 @@
-// BleedAlert in the browser: same model, preprocessing, triage rules and heatmap as the
-// Python app, run locally with ONNX Runtime Web. Nothing is uploaded.
-const LABELS = ['any', 'epidural', 'intraparenchymal', 'intraventricular', 'subarachnoid', 'subdural'];
-const URGENT = 0.65, UNSURE_LOW = 0.35; // same thresholds as app.py
-const ORDER = { URGENT: 0, 'NEEDS HUMAN REVIEW': 1, ROUTINE: 2 };
-const SAMPLES = ['synthetic_intraparenchymal.dcm', 'synthetic_intraventricular.dcm', 'synthetic_normal.dcm', 'synthetic_subdural.dcm'];
+// The worklist. reader.js does the reading, this draws the head and keeps the line in order.
+import * as THREE from './vendor/three.module.min.js';
 
-ort.env.wasm.wasmPaths = new URL('vendor/', location.href).href;
-ort.env.wasm.numThreads = 1; // GitHub Pages has no cross-origin isolation
-let session = null;
-const studies = new Map(); // study key -> case
-let selected = null;
-const alerted = new Set();
+const LABELS = ['any', 'epidural', 'intraparenchymal', 'intraventricular', 'subarachnoid', 'subdural'];
+const URGENT = 0.65, UNSURE = 0.35; // same thresholds as app.py
+const SLICES = 16;
+/** What was drawn into each made up head. The model is not told. */
+const HEADS = [
+  { kind: 'subdural', drawn: 'blood under the skull', seed: 1 },
+  { kind: 'intraparenchymal', drawn: 'a clot in the brain', seed: 8 },
+  { kind: 'normal', drawn: 'nothing wrong', seed: 22 },
+  { kind: 'intraventricular', drawn: 'blood in the ventricles', seed: 15 },
+];
+const WHERE = { epidural: 'outside the lining', intraparenchymal: 'inside the brain', intraventricular: 'in the ventricles', subarachnoid: 'on the surface', subdural: 'under the lining' };
 
 const $ = (id) => document.getElementById(id);
-const triage = (p) => (p >= URGENT ? 'URGENT' : p >= UNSURE_LOW ? 'NEEDS HUMAN REVIEW' : 'ROUTINE');
-const pct = (p) => `${(p * 100).toFixed(p >= 0.995 || p < 0.005 ? 0 : 1)}%`;
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const triage = (p) => (p >= URGENT ? 'URGENT' : p >= UNSURE ? 'REVIEW' : 'ROUTINE');
+const SAY = { URGENT: 'Urgent', REVIEW: 'Review', ROUTINE: 'Routine' };
+const pct = (p) => `${(p * 100).toFixed(p >= 0.9995 || p < 0.0005 ? 0 : 1)}%`;
+const mix = (a, b, t) => a + (b - a) * t;
+const ease = (t) => t * t * (3 - 2 * t);
 
-function summarize(p, subtype, status) {
-  // Same template the Python app uses when no Gemini key is set.
-  return `Triage ${status}. Model estimates ${Math.round(p * 100)}% probability of intracranial hemorrhage` +
-    (status !== 'ROUTINE' ? `, most consistent with ${subtype}.` : '.') +
-    ' This is triage support only. A physician must review the images.';
+const studies = new Map();
+let current = null; // the study on screen
+let open = null; // the slice pulled out of it
+let touched = false;
+
+/* ── The head ── */
+
+const canvas = $('stack');
+let renderer = null;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+} catch {
+  // No WebGL in this browser. The open slice is drawn flat instead.
 }
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 50);
+const head = new THREE.Group();
+scene.add(head);
+const sheet = new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2);
 
-async function init() {
-  try {
-    session = await ort.InferenceSession.create('model.onnx', { executionProviders: ['wasm'] });
-    $('mode').textContent = 'Model loaded · runs in your browser';
-    $('loadDemo').disabled = false;
-  } catch (e) {
-    $('mode').textContent = 'Could not load the model: ' + e.message;
+function paint(image, heat) {
+  // The scan, with everything outside the skull see through. With `heat`, where the model looked, on its own.
+  const out = new Uint8Array(256 * 256 * 4);
+  for (let i = 0; i < 65536; i++) {
+    const [r, g, b] = [image[i * 3], image[i * 3 + 1], image[i * 3 + 2]];
+    if (heat) {
+      const x = ((i % 256) + 0.5) / 32 - 0.5, y = (Math.floor(i / 256) + 0.5) / 32 - 0.5;
+      const v = r + g + b > 24 ? bilinear(heat, x, y) : 0;
+      out.set([255, mix(70, 214, v * v), mix(30, 130, v ** 3), 255 * 0.86 * v], i * 4);
+    } else out.set([r, g, b, Math.min(255, (r + g + b) * 9)], i * 4);
   }
+  const t = new THREE.DataTexture(out, 256, 256);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.minFilter = t.magFilter = THREE.LinearFilter;
+  t.flipY = false;
+  t.needsUpdate = true;
+  return t;
+}
+function bilinear(m, x, y) {
+  x = Math.min(Math.max(x, 0), 7); y = Math.min(Math.max(y, 0), 7);
+  const x0 = Math.floor(x), y0 = Math.floor(y), x1 = Math.min(x0 + 1, 7), y1 = Math.min(y0 + 1, 7), fx = x - x0, fy = y - y0;
+  return (m[y0 * 8 + x0] * (1 - fx) + m[y0 * 8 + x1] * fx) * (1 - fy) + (m[y1 * 8 + x0] * (1 - fx) + m[y1 * 8 + x1] * fx) * fy;
+}
+function addSlice(study, s) {
+  if (!renderer) return;
+  const look = (map, extra) => new THREE.MeshBasicMaterial({ map, transparent: true, depthWrite: false, side: THREE.DoubleSide, ...extra });
+  s.mesh = new THREE.Mesh(sheet, look(paint(s.image)));
+  s.glow = new THREE.Mesh(sheet, look(paint(s.image, s.heat), { blending: THREE.AdditiveBlending, opacity: 0 }));
+  s.glow.position.y = 0.004;
+  s.mesh.add(s.glow);
+  s.mesh.renderOrder = s.place;
+  s.glow.renderOrder = s.place + 0.5;
+  s.born = clock;
+  s.show = 0;
+  if (study === current) head.add(s.mesh);
 }
 
-async function analyze(buffer, name) {
-  const pre = BleedPre.fromDicom(buffer, dicomParser);
-  const out = await session.run({ image: new ort.Tensor('float32', pre.tensor, [1, 3, 256, 256]) });
-  const probs = Array.from(out.probs.data);
-  const scores = Object.fromEntries(LABELS.map((l, i) => [l, probs[i]]));
-  const subtype = LABELS.slice(1).reduce((a, b) => (scores[b] > scores[a] ? b : a));
-  const status = triage(scores.any);
-  const key = pre.studyUid || name;
-  const slice = { name, scores, subtype, status, rgb: pre.rgb, cam: Float32Array.from(out.cam.data) };
-  const existing = studies.get(key);
-  if (!existing) {
-    studies.set(key, { key, patient: pre.patient || name, added: Date.now(), slices: 1, best: slice, reviewed: false });
-  } else {
-    // A study's score is its most suspicious slice, like the server version.
-    existing.slices += 1;
-    if (scores.any > existing.best.scores.any) existing.best = slice;
+let clock = 0, turn = 0.5, spread = 0, drag = null;
+const look = { x: 0, y: 0, wx: 0, wy: 0 };
+canvas.addEventListener('pointerdown', (e) => { drag = { x: e.clientX, turn }; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', (e) => {
+  if (drag) turn = drag.turn - (e.clientX - drag.x) / 160;
+  look.wx = (e.clientX / innerWidth) * 2 - 1; look.wy = (e.clientY / innerHeight) * 2 - 1;
+});
+canvas.addEventListener('pointerup', () => { drag = null; });
+
+function draw(dt) {
+  clock += dt;
+  if (!drag) turn += dt * 0.16;
+  const near = calm ? 1 : 1 - Math.exp(-dt * 5);
+  look.x += (look.wx - look.x) * near; look.y += (look.wy - look.y) * near;
+  spread += ((open ? 1 : 0) - spread) * (calm ? 1 : 1 - Math.exp(-dt * 3.4));
+  const s = ease(Math.min(1, Math.max(0, spread)));
+  const all = current?.slices ?? [];
+  const many = Math.max(...all.map((x) => x.place + 1), SLICES);
+  const gap = 2.05 / many;
+  const pulse = 0.62 + 0.38 * Math.sin(clock * 2.4);
+  for (const x of all) {
+    if (!x.mesh) continue;
+    const mine = x === open, above = open && x.place > open.place;
+    const fresh = Math.exp(-(clock - x.born) * 2.2);
+    let y = (x.place - (many - 1) / 2) * gap;
+    if (open) y = mix(y, mine ? 0.06 : above ? y + 1.5 + (x.place - open.place) * 0.12 : (x.place - open.place) * gap * 0.62 - 0.1, s);
+    x.y ??= y + 0.5;
+    x.y += (y - x.y) * (calm ? 1 : 1 - Math.exp(-dt * 9));
+    x.mesh.position.y = x.y;
+    x.mesh.scale.setScalar(mix(1, mine ? 1.12 : 1, s));
+    x.show += ((mine ? 1 : above ? 0 : open ? 0.32 : 0.6 + 0.4 * fresh) - x.show) * (calm ? 1 : 1 - Math.exp(-dt * 6));
+    x.mesh.material.opacity = x.show;
+    x.mesh.visible = x.show > 0.01;
+    x.glow.material.opacity = mine ? s * pulse : fresh * 0.5 * x.scores[0];
   }
+  if (!renderer) return;
+  const aspect = canvas.width / canvas.height;
+  camera.aspect = aspect;
+  const far = (aspect < 1 ? 5.2 / Math.max(0.62, aspect) : 6.3) - s * 0.5;
+  const up = mix(0.42, 0.98, s) + look.y * 0.12, round = turn * (1 - s * 0.0) + look.x * 0.3;
+  camera.position.set(Math.sin(round) * Math.cos(up) * far, Math.sin(up) * far, Math.cos(round) * Math.cos(up) * far);
+  camera.lookAt(0, 0, 0);
+  camera.setViewOffset(canvas.width, canvas.height, aspect < 1 ? canvas.width * 0.05 : 0, canvas.height * (aspect < 1 ? 0.0 : 0.02), canvas.width, canvas.height);
+  renderer.render(scene, camera);
 }
-
-async function addFiles(files) {
-  const errors = [];
-  for (const f of files) {
-    try {
-      await analyze(await f.arrayBuffer(), f.name);
-    } catch (e) {
-      errors.push(`${f.name}: ${e.message}`);
-    }
-    render();
+function size() {
+  const { clientWidth: w, clientHeight: h } = $('room');
+  if (renderer) {
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(w, h, false);
   }
-  if (errors.length) $('drop').innerHTML = `Some files could not be read:<br><small>${errors.map(escapeHtml).join('<br>')}</small>`;
+  draw(0);
 }
+addEventListener('resize', size);
+let before = performance.now(), seen = true;
+new IntersectionObserver(([e]) => { seen = e.isIntersecting; }).observe($('room'));
+requestAnimationFrame(function loop(time) {
+  if (seen) draw(Math.min(0.05, Math.max(0, (time - before) / 1000)));
+  before = time;
+  requestAnimationFrame(loop);
+});
 
-function queue() {
-  return [...studies.values()].filter((s) => !s.reviewed)
-    .sort((a, b) => ORDER[a.best.status] - ORDER[b.best.status] || a.added - b.added);
-}
+/* ── The worklist ── */
 
-function render() {
-  const items = $('items');
-  items.innerHTML = '';
-  for (const s of queue()) {
-    const b = s.best;
-    const el = document.createElement('div');
-    el.className = `item ${b.status.split(' ')[0]} ${selected === s.key ? 'active' : ''}`;
-    el.tabIndex = 0;
-    el.innerHTML = `<span class="dot"></span><div><b>${b.status} · ${pct(b.scores.any)}</b>
-      <small>${s.slices} slice${s.slices > 1 ? 's' : ''} · ${escapeHtml(b.name)}</small></div>`;
-    el.onclick = () => show(s.key);
-    el.onkeydown = (e) => { if (e.key === 'Enter') show(s.key); };
-    items.appendChild(el);
-    if (b.status === 'URGENT' && !alerted.has(s.key)) {
-      alerted.add(s.key);
-      speak(`Urgent head CT. Likely ${b.subtype} bleed. Please review now.`);
-    }
+const worst = (s) => s.slices.reduce((a, b) => (b.scores[0] > a.scores[0] ? b : a), s.slices[0]);
+const kindOf = (s) => LABELS.slice(1).reduce((a, b) => (s.scores[LABELS.indexOf(b)] > s.scores[LABELS.indexOf(a)] ? b : a));
+
+function show(study, slice) {
+  if (current !== study) {
+    head.clear();
+    for (const s of study.slices) if (s.mesh) { s.y = undefined; head.add(s.mesh); }
+    spread = 0;
   }
-  if (!selected && queue().length) show(queue()[0].key);
-}
-
-function draw(canvas, rgb, cam) {
-  const size = 256;
-  canvas.width = canvas.height = size;
-  const ctx = canvas.getContext('2d');
-  const img = ctx.createImageData(size, size);
-  for (let i = 0; i < size * size; i++) {
-    let r = rgb[i * 3], g = rgb[i * 3 + 1], b = rgb[i * 3 + 2];
-    if (cam) {
-      // Bilinear upsample of the 8x8 map, then a red overlay at 55% max opacity (as model.overlay()).
-      const y = Math.floor(i / size), x = i % size;
-      const a = 0.55 * bilinear(cam, 8, (x + 0.5) * 8 / size - 0.5, (y + 0.5) * 8 / size - 0.5);
-      r = r * (1 - a) + 255 * a; g *= 1 - a; b *= 1 - a;
-    }
-    img.data.set([r, g, b, 255], i * 4);
-  }
-  ctx.putImageData(img, 0, 0);
-}
-
-function bilinear(m, n, x, y) {
-  x = Math.min(Math.max(x, 0), n - 1); y = Math.min(Math.max(y, 0), n - 1);
-  const x0 = Math.floor(x), y0 = Math.floor(y), x1 = Math.min(x0 + 1, n - 1), y1 = Math.min(y0 + 1, n - 1);
-  const fx = x - x0, fy = y - y0;
-  return (m[y0 * n + x0] * (1 - fx) + m[y0 * n + x1] * fx) * (1 - fy) + (m[y1 * n + x0] * (1 - fx) + m[y1 * n + x1] * fx) * fy;
-}
-
-function show(key) {
-  selected = key;
-  const s = studies.get(key);
-  const b = s.best;
-  const rows = LABELS.map((l) => `<span>${l === 'any' ? '<b>Any bleed</b>' : l}</span>
-    <span class="bar"><i style="width:${(b.scores[l] * 100).toFixed(1)}%;${b.scores[l] >= URGENT ? 'background:var(--urgent)' : ''}"></i></span>
-    <span>${pct(b.scores[l])}</span>`).join('');
-  $('detail').innerHTML = `
-    <span class="status s-${b.status.split(' ')[0]}">${b.status}</span>
-    <h2>${escapeHtml(b.name)}</h2>
-    <p class="note">Most suspicious of ${s.slices} slice${s.slices > 1 ? 's' : ''} in this study</p>
-    <div class="imgs">
-      <figure><canvas id="cScan" aria-label="CT slice"></canvas><figcaption>Scan</figcaption></figure>
-      <figure><canvas id="cHeat" aria-label="CT slice with heatmap"></canvas><figcaption>Where the model is looking</figcaption></figure>
-    </div>
-    <p>Bleed probability <b>${pct(b.scores.any)}</b> · most likely subtype <b>${b.subtype}</b></p>
-    <div class="summary">${summarize(b.scores.any, b.subtype, b.status)}</div>
-    <h3 style="font-size:14px;color:var(--quiet);margin:20px 0 8px">All scores</h3>
-    <div class="scores">${rows}</div>
-    <p style="margin-top:20px"><button id="rev">Mark reviewed</button>
-      <button id="say" style="background:var(--panel);color:var(--ink);border:1px solid var(--line)">Read aloud</button></p>
-    <p class="note">Triage support only. Not a diagnosis. A physician reviews every scan.
-      The full app adds Gemini-written summaries and a SQLite worklist.</p>`;
-  draw($('cScan'), b.rgb, null);
-  draw($('cHeat'), b.rgb, b.cam);
-  $('rev').onclick = () => { s.reviewed = true; selected = null; $('detail').innerHTML = '<p class="note">Reviewed. Pick the next case.</p>'; render(); };
-  $('say').onclick = () => speak(summarize(b.scores.any, b.subtype, b.status));
+  current = study;
+  open = slice ?? (study.done ? worst(study) : null);
   render();
 }
 
-function speak(text) {
-  if (!('speechSynthesis' in window)) return;
-  speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+function render() {
+  const s = current;
+  if (!s) return;
+  const n = s.slices.length;
+  const top = n ? worst(s) : null;
+  const status = s.done ? triage(top.scores[0]) : '';
+  document.body.className = status;
+  if (!s.done) {
+    $('call').textContent = n ? `Slice ${n}` : 'Reading';
+    $('why').textContent = n ? `of ${s.total}, ${pct(s.slices.at(-1).scores[0])} likely a bleed` : 'the first slice';
+  } else {
+    const at = open ?? top;
+    $('call').textContent = SAY[status];
+    $('why').textContent = at === top
+      ? `${pct(top.scores[0])} likely a bleed${status === 'ROUTINE' ? '' : `, ${WHERE[kindOf(top)]}`}${s.head?.kind === 'normal' && status !== 'ROUTINE' ? '. A false alarm, this one is clean' : ''}`
+      : `this slice, ${pct(at.scores[0])}`;
+  }
+  $('aloud').hidden = $('reviewed').hidden = !s.done;
+
+  const bars = $('slices');
+  const many = Math.max(s.total, n);
+  if (bars.children.length !== many || bars.study !== s) {
+    bars.study = s;
+    bars.replaceChildren(...Array.from({ length: many }, (_, i) => {
+      const b = document.createElement('button');
+      b.append(document.createElement('i'));
+      b.onclick = () => { touched = true; const x = s.slices.find((q) => q.place === many - 1 - i); if (x && s.done) show(s, x); };
+      return b;
+    }));
+  }
+  for (const x of s.slices) {
+    const b = bars.children[many - 1 - x.place];
+    b.firstChild.style.setProperty('--p', x.scores[0]);
+    b.classList.toggle('hot', x.scores[0] >= URGENT);
+    b.setAttribute('aria-pressed', x === open);
+    b.ariaLabel = `${x.name}, ${pct(x.scores[0])}`;
+  }
+
+  const waiting = [...studies.values()].filter((x) => x.done && !x.reviewed).sort((a, b) => worst(b).scores[0] - worst(a).scores[0]);
+  $('queue').replaceChildren(...waiting.map((x) => {
+    x.chip ??= (() => {
+      const b = document.createElement('button');
+      const c = document.createElement('canvas');
+      c.width = c.height = 128;
+      const pen = c.getContext('2d'), full = document.createElement('canvas');
+      full.width = full.height = 256;
+      const w = worst(x), data = new ImageData(256, 256);
+      for (let i = 0; i < 65536; i++) data.data.set([w.image[i * 3], w.image[i * 3 + 1], w.image[i * 3 + 2], Math.min(255, (w.image[i * 3] + w.image[i * 3 + 1] + w.image[i * 3 + 2]) * 9)], i * 4);
+      full.getContext('2d').putImageData(data, 0, 0);
+      pen.drawImage(full, 18, 18, 220, 220, 0, 0, 128, 128);
+      const words = document.createElement('span');
+      words.innerHTML = `<b>${pct(w.scores[0])}</b><span></span>`;
+      words.lastChild.textContent = x.head ? `drawn with ${x.head.drawn}` : x.name;
+      b.append(c, words);
+      b.onclick = () => { touched = true; show(x); };
+      return b;
+    })();
+    x.chip.setAttribute('aria-pressed', x === s);
+    return x.chip;
+  }));
 }
 
-function escapeHtml(t) {
-  return String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
+/* ── Reading ── */
 
-// ── Queueing simulation, ported from simulate.py (same algorithm and defaults) ──
+const reader = new Worker('reader.js');
+function studyFor(id, extra) {
+  if (!studies.has(id)) studies.set(id, { id, slices: [], done: false, total: SLICES, ...extra });
+  return studies.get(id);
+}
+let next = 0;
+function readHead() {
+  if (next >= HEADS.length) return;
+  const h = HEADS[next];
+  const study = studyFor(`head ${++next}`, { head: h });
+  if (!touched) show(study);
+  reader.postMessage({ type: 'head', study: study.id, kind: h.kind, seed: h.seed, slices: SLICES });
+}
+reader.onmessage = ({ data }) => {
+  if (data.type === 'ready') readHead();
+  if (data.type === 'failed') { $('call').textContent = 'No model'; $('why').textContent = `It could not be loaded here: ${data.message}`; }
+  if (data.type === 'unreadable') { $('note').textContent = `${data.name} could not be read. ${data.message}`; }
+  if (data.type === 'slice') {
+    const study = studyFor(data.study, { name: data.name, total: Math.max(1, files) });
+    const s = { place: data.place, name: data.name, scores: data.scores, image: data.image, heat: data.heat };
+    study.slices.push(s);
+    addSlice(study, s);
+    if (data.own && current !== study) show(study);
+    else if (study === current) render();
+  }
+  if (data.type === 'done') {
+    const study = studies.get(data.study);
+    study.done = true;
+    if (study === current) show(study);
+    else render();
+    // Leave the answer up for a while, then read the next head.
+    if (study.head) setTimeout(readHead, calm ? 0 : 4200);
+  }
+};
+
+let files = 0;
+async function add(list) {
+  const mine = [...list];
+  files = mine.length;
+  touched = true;
+  for (const [i, f] of mine.entries()) reader.postMessage({ type: 'file', buffer: await f.arrayBuffer(), name: f.name, place: mine.length - 1 - i, last: i === mine.length - 1 });
+}
+$('file').onchange = (e) => add(e.target.files);
+const room = $('room');
+room.ondragover = (e) => { e.preventDefault(); room.classList.add('over'); };
+room.ondragleave = () => room.classList.remove('over');
+room.ondrop = (e) => { e.preventDefault(); room.classList.remove('over'); add(e.dataTransfer.files); };
+
+$('reviewed').onclick = () => {
+  current.reviewed = true;
+  const rest = [...studies.values()].filter((x) => x.done && !x.reviewed).sort((a, b) => worst(b).scores[0] - worst(a).scores[0]);
+  if (rest[0]) show(rest[0]);
+  else { render(); $('call').textContent = 'All read'; $('why').textContent = 'nothing left in the line'; }
+};
+$('aloud').onclick = () => {
+  const w = worst(current), status = triage(w.scores[0]);
+  const text = `${SAY[status]}. The model gives a ${Math.round(w.scores[0] * 100)} percent chance of a bleed${status === 'ROUTINE' ? '' : `, most like ${kindOf(w)}`}. A doctor must review the images.`;
+  if ('speechSynthesis' in window) speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+};
+
+/* ── Queueing simulation, ported from simulate.py (same algorithm and defaults) ── */
 function rng(seed) { // mulberry32
   return () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
@@ -186,27 +311,8 @@ function simulate(perDay = 120, bleedRate = 0.1, readMin = 8, sens = 0.9, spec =
 function sim() {
   const n = +$('load').value; $('loadv').textContent = n;
   const r = simulate(n);
-  $('simout').innerHTML = `Average wait for a bleed patient: <b>${r.fifo.toFixed(1)} min</b> first come first served vs ` +
-    `<b>${r.triage.toFixed(1)} min</b> with BleedAlert. <b>${(r.fifo - r.triage).toFixed(1)} minutes sooner.</b>`;
+  $('simout').innerHTML = `A patient with a bleed waits <b>${r.fifo.toFixed(1)} minutes</b> in the order scans arrive, and <b>${r.triage.toFixed(1)} minutes</b> when the model sorts the line.`;
 }
-
-// ── Wiring ──
-const drop = $('drop'), input = $('file');
-drop.onclick = () => input.click();
-drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') input.click(); };
-input.onchange = (e) => addFiles(e.target.files);
-drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
-drop.ondragleave = () => drop.classList.remove('over');
-drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); };
-$('loadDemo').onclick = async (e) => {
-  e.target.disabled = true; e.target.textContent = 'Scoring…';
-  for (const name of SAMPLES) {
-    const res = await fetch('demo/' + name);
-    await analyze(await res.arrayBuffer(), name);
-  }
-  render();
-  e.target.disabled = false; e.target.textContent = 'Load 4 sample scans';
-};
 $('load').oninput = sim;
-setTimeout(sim, 0);
-init();
+setTimeout(sim, 300);
+size();

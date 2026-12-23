@@ -1,0 +1,207 @@
+@font-face {
+  font-family: Figtree;
+  src: url(figtree.woff2) format("woff2");
+  font-weight: 300 900;
+}
+:root {
+  --night: #0b0913;
+  --bone: #fdf3b4;
+  --blood: #ff7d47;
+  --edge: clamp(18px, 3.4vmin, 40px);
+}
+* {
+  box-sizing: border-box;
+}
+html {
+  background: var(--night);
+}
+body {
+  margin: 0;
+  color: var(--bone);
+  font: 500 16px/1.4 Figtree, system-ui, sans-serif;
+}
+h1,
+h2,
+p {
+  margin: 0;
+}
+a,
+button,
+label {
+  color: inherit;
+  font: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+:focus-visible,
+label:focus-within {
+  outline: 2px solid var(--bone);
+  outline-offset: 4px;
+}
+#room {
+  position: relative;
+  height: 100svh;
+  min-height: 560px;
+  overflow: hidden;
+  background: radial-gradient(90% 70% at 55% 52%, #2a1a3c, transparent), var(--night);
+}
+#room.over {
+  box-shadow: inset 0 0 0 4px var(--blood);
+}
+#stack {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: pan-y;
+}
+#verdict {
+  position: absolute;
+  left: var(--edge);
+  top: var(--edge);
+  pointer-events: none;
+}
+#verdict h1 {
+  font-size: clamp(44px, 10vmin, 104px);
+  font-weight: 700;
+  line-height: 0.95;
+  letter-spacing: -0.045em;
+}
+#verdict p {
+  margin-top: 8px;
+  font-size: clamp(16px, 2.6vmin, 22px);
+}
+.URGENT #verdict h1 {
+  color: var(--blood);
+}
+#slices {
+  position: absolute;
+  right: var(--edge);
+  top: 50%;
+  transform: translateY(-50%);
+  display: grid;
+  width: clamp(64px, 14vmin, 150px);
+}
+#slices button {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  height: clamp(12px, 2.7vmin, 24px);
+}
+#slices i {
+  display: block;
+  height: 42%;
+  min-width: 3px;
+  width: calc(var(--p, 0) * 100%);
+  background: #7d6a7c;
+  border-radius: 99px;
+  transition: width 0.45s cubic-bezier(0.2, 1.2, 0.4, 1), background 0.3s;
+}
+#slices .hot i {
+  background: var(--blood);
+}
+#slices [aria-pressed="true"] i {
+  height: 90%;
+  background: var(--bone);
+}
+#line {
+  position: absolute;
+  inset: auto 0 0;
+  padding: 0 var(--edge) var(--edge);
+  display: grid;
+  gap: 14px;
+}
+#note {
+  font-size: 14px;
+  opacity: 0.75;
+}
+#queue {
+  display: flex;
+  gap: clamp(12px, 3vmin, 28px);
+}
+#queue button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  opacity: 0.55;
+  transition: opacity 0.3s;
+}
+#queue button:hover,
+#queue [aria-pressed="true"] {
+  opacity: 1;
+}
+#queue canvas {
+  width: clamp(44px, 8.6vmin, 68px);
+  height: clamp(44px, 8.6vmin, 68px);
+}
+#queue b {
+  display: block;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+#queue span span {
+  display: block;
+  font-size: 13px;
+  line-height: 1.2;
+}
+#acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 26px;
+}
+#acts > *:not([hidden]) {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+#acts input {
+  position: absolute;
+  width: 1px;
+  opacity: 0;
+}
+#day {
+  padding: 14vmin var(--edge);
+  max-width: 820px;
+  display: grid;
+  gap: 18px;
+  font-size: 19px;
+}
+#day h2 {
+  font-size: clamp(32px, 6vmin, 60px);
+  line-height: 1;
+  letter-spacing: -0.035em;
+}
+#day input {
+  vertical-align: middle;
+  accent-color: var(--blood);
+}
+#day b {
+  color: var(--blood);
+}
+#day .small {
+  font-size: 15px;
+  opacity: 0.75;
+}
+@media (max-width: 720px) {
+  #queue span {
+    display: none;
+  }
+  #queue b,
+  #queue span:has(b) {
+    display: block;
+  }
+  #queue span span {
+    display: none;
+  }
+  #queue button {
+    flex-direction: column;
+    gap: 2px;
+    font-size: 14px;
+  }
+  #acts {
+    font-size: 14px;
+    gap: 4px 18px;
+  }
+}
