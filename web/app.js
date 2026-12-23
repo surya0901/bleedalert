@@ -65,7 +65,16 @@ function bilinear(m, x, y) {
   return (m[y0 * 8 + x0] * (1 - fx) + m[y0 * 8 + x1] * fx) * (1 - fy) + (m[y1 * 8 + x0] * (1 - fx) + m[y1 * 8 + x1] * fx) * fy;
 }
 function addSlice(study, s) {
-  if (!renderer) return;
+  if (!renderer) {
+    // Two flat pictures, the slice and where the model looked, for drawFlat.
+    s.flat = [paint(s.image), paint(s.image, s.heat)].map(({ image }) => {
+      const c = document.createElement('canvas');
+      c.width = image.width; c.height = image.height;
+      c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(image.data), image.width), 0, 0);
+      return c;
+    });
+    return;
+  }
   const look = (map, extra) => new THREE.MeshBasicMaterial({ map, transparent: true, depthWrite: false, side: THREE.DoubleSide, ...extra });
   s.mesh = new THREE.Mesh(sheet, look(paint(s.image)));
   s.glow = new THREE.Mesh(sheet, look(paint(s.image, s.heat), { blending: THREE.AdditiveBlending, opacity: 0 }));
@@ -113,18 +122,35 @@ function draw(dt) {
     x.mesh.visible = x.show > 0.01;
     x.glow.material.opacity = mine ? s * pulse : fresh * 0.5 * x.scores[0];
   }
-  if (!renderer) return;
+  if (!renderer) return drawFlat(open ?? all.at(-1));
   const aspect = canvas.width / canvas.height;
   camera.aspect = aspect;
   const far = (aspect < 1 ? 5.2 / Math.max(0.62, aspect) : 6.3) - s * 0.5;
   const up = mix(0.42, 0.98, s) + look.y * 0.12, round = turn * (1 - s * 0.0) + look.x * 0.3;
   camera.position.set(Math.sin(round) * Math.cos(up) * far, Math.sin(up) * far, Math.cos(round) * Math.cos(up) * far);
   camera.lookAt(0, 0, 0);
-  camera.setViewOffset(canvas.width, canvas.height, aspect < 1 ? canvas.width * 0.05 : 0, canvas.height * (aspect < 1 ? 0.0 : 0.02), canvas.width, canvas.height);
+  camera.setViewOffset(canvas.width, canvas.height, aspect < 1 ? canvas.width * 0.05 : 0, canvas.height * (aspect < 1 ? 0.075 * s : 0.02), canvas.width, canvas.height);
   renderer.render(scene, camera);
+}
+function drawFlat(slice) {
+  const pen = canvas.getContext('2d');
+  if (!pen) return;
+  const [w, h] = [canvas.width, canvas.height];
+  pen.clearRect(0, 0, w, h);
+  if (!slice?.flat) return;
+  const side = Math.min(w * 0.68, h * 0.62);
+  for (const [i, picture] of slice.flat.entries()) {
+    pen.globalAlpha = i && slice !== open ? 0 : 1;
+    pen.drawImage(picture, (w - side) / 2, h * 0.45 - side / 2, side, side);
+  }
+  pen.globalAlpha = 1;
 }
 function size() {
   const { clientWidth: w, clientHeight: h } = $('room');
+  if (!renderer) {
+    canvas.width = w * Math.min(devicePixelRatio, 2);
+    canvas.height = h * Math.min(devicePixelRatio, 2);
+  }
   if (renderer) {
     renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     renderer.setSize(w, h, false);
